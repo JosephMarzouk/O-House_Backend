@@ -113,6 +113,8 @@ describe('phone input: an app bug is refused (parked), never retried forever', (
     expect(optionalText('Tap was leaking', 'note')).toBe('Tap was leaking');
     expect(code(() => optionalText(42, 'answer'))).toBe('INVALID_FIELD');
     expect(code(() => optionalText('x'.repeat(2001), 'note'))).toBe('INVALID_FIELD');
+    // A single-choice answer is the picked option's id, passed through as it is (19 Nov).
+    expect(optionalText('5b0e2c1a-7d3f-4c2e-9a10-1f2e3d4c5b6a', 'answer')).toBe('5b0e2c1a-7d3f-4c2e-9a10-1f2e3d4c5b6a');
   });
 });
 
