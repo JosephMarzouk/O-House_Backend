@@ -167,6 +167,35 @@ the Q-decisions live in the migration headers. What the API carries:
   sender and the "all departments" list need whole-club scope; a department's list only that
   department's scope.
 
+## Multiple-choice questions and question categories (migration `20261119121123_choice_and_categories`)
+
+No function changed its parameters, and the API needed no code change: `GET /assignments` reads
+`assignment_items` with `select('*')`, and an answer is still one string.
+
+- **Type `choice`.** A question carries `options: [{id, text_en, text_ar}]` (2–10, kept by the portal's
+  `templateItems`); staff pick **one**, and the answer stored is the **option id**, so renaming an
+  option later never changes old answers. `assignment_items.options` holds the copy. The rule is
+  `correct = {"in": [optionId, …]}` and `answer_ok()` returns true when the answer is one of them
+  (an empty list, or no rule, accepts anything); every older branch (`eq`, `min` / `max`) is
+  unchanged. `mark_item_done` still never raises over an answer: an unknown id simply fails
+  `answer_ok` and the item goes to `follow_up`, like a wrong yes/no.
+- **Categories.** `templates.categories` is an ordered `[{id, name_en, name_ar}]`; a question in
+  `templates.items` may carry `category_id`. `private.place_items(items, categories, keep)` returns a
+  place's questions the way a checklist gets them: only the categories in `keep` (an array of ids;
+  anything else = all), questions with no known category first, then by category order, then by their
+  own order, each stamped with `category_id` / `category_en` / `category_ar`. `create_task_group` and
+  `schedule_rounds` call it with the place entry's `"categories"` (absent = all); a place left with no
+  questions is skipped by `schedule_rounds` (counted in `skipped`) and refused by `create_task_group`
+  (`NO_ITEMS`). Questions without a category are always kept.
+- **`private.create_assignment`** also copies `options` and the category stamp onto each
+  `assignment_items` row (`options`, `category_id`, `category_en`, `category_ar`). They are
+  **snapshots**: renaming or deleting a category on the place never changes a checklist already made.
+  The single-place New task sends its items already ordered and stamped, so the public
+  `create_assignment` is unchanged.
+- **Rollout order.** An app build before 5 shows a `choice` question as Yes/No (its unknown-type
+  fallback) and, until then, categories just look like a flat list. Hand out build 5 and raise
+  `app_release.min_build` to 5 before an admin creates the first choice question.
+
 ## Roles (migrations `20260929125516`, `…125625`, `…162634`)
 
 - **Defaults, seeded to match the old four:** Admin (locked, whole club, everything except "Staff
