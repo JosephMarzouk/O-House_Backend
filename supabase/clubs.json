@@ -1,0 +1,4 @@
+{
+  "_comment": "Every club's database, for migrate-clubs.ps1. Session pooler address WITHOUT the password (Supabase -> Connect -> Session pooler, then delete ':[YOUR-PASSWORD]'). Nothing secret goes in this file. Add a club once its project exists.",
+  "ohouse": "postgresql://postgres.ptonujazlljpkgpfrkpw@aws-1-eu-west-1.pooler.supabase.com:5432/postgres?sslmode=require"
+}
