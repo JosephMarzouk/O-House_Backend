@@ -104,6 +104,29 @@ describe('AuthGuard', () => {
     expect((await s.call({ ...s.bearer(A), 'x-club': 'a' })).status).toBe(200);
   });
 
+  it('refuses a token from a client the Access setting no longer allows → 403 PLATFORM_DENIED', async () => {
+    const asApp = (s: ReturnType<typeof setup>) => ({ authorization: `Bearer ${s.tokens.accessToken(A, USER, Date.now(), 'app')}` });
+    const asPortal = (s: ReturnType<typeof setup>) => ({ authorization: `Bearer ${s.tokens.accessToken(A, USER, Date.now(), 'portal')}` });
+
+    const portalOnly = setup({ profile: { ...PROFILE, platform_access: 'portal' } });
+    const r = await portalOnly.call({ ...asApp(portalOnly), 'x-club': 'a' });
+    expect(r).toMatchObject({ status: 403, body: { code: 'PLATFORM_DENIED' } });
+    expect((await portalOnly.call({ ...asPortal(portalOnly), 'x-club': 'a' })).status).toBe(200);
+
+    const appOnly = setup({ profile: { ...PROFILE, platform_access: 'app' } });
+    expect((await appOnly.call({ ...asPortal(appOnly), 'x-club': 'a' })).status).toBe(403);
+    expect((await appOnly.call({ ...asApp(appOnly), 'x-club': 'a' })).status).toBe(200);
+
+    const both = setup({ profile: { ...PROFILE, platform_access: 'both' } });
+    expect((await both.call({ ...asApp(both), 'x-club': 'a' })).status).toBe(200);
+    expect((await both.call({ ...asPortal(both), 'x-club': 'a' })).status).toBe(200);
+  });
+
+  it('lets a token from before the client claim through until it expires', async () => {
+    const s = setup({ profile: { ...PROFILE, platform_access: 'portal' } });
+    expect((await s.call({ ...s.bearer(A), 'x-club': 'a' })).status).toBe(200);
+  });
+
   it('caches the profile per club and user for 60 s', async () => {
     const s = setup();
     await s.call({ ...s.bearer(A), 'x-club': 'a' });

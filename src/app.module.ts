@@ -11,6 +11,7 @@ import { HealthController } from './health/health.controller';
 import { SyncModule } from './sync/sync.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { ReportMailModule } from './reports/report-mail.module';
+import { RetentionModule } from './media/retention.module';
 import { ErrorsFilter } from './common/errors.filter';
 import { parseLogin } from './auth/logins';
 import { AppReleaseService, AppVersionGuard } from './app-release/app-release';
@@ -53,6 +54,7 @@ export class UserThrottlerGuard extends ThrottlerGuard {
     SyncModule,
     NotificationsModule, // the push worker; idle for a club without a Firebase key
     ReportMailModule, // the report emails; idle for a club without `mail`
+    RetentionModule, // 3-month evidence retention; off unless RETENTION=on / dry-run
   ],
   controllers: [HealthController],
   providers: [

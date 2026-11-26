@@ -68,6 +68,15 @@ describe('POST /admin/staff: can_assign_role, asked as the caller, is the only r
     expect(s.inserted.user_logins[0]).toMatchObject({ phone: '+201012345678' });
   });
 
+  it('stores the Access setting; none (an older portal) is both; anything else is a 400', async () => {
+    const s = setup(true);
+    await s.svc.createStaff(club, caller, { ...NEW_STAFF, access: 'app' });
+    expect(s.inserted.profiles[0]).toMatchObject({ platform_access: 'app' });
+    await s.svc.createStaff(club, caller, NEW_STAFF);
+    expect(s.inserted.profiles[1]).toMatchObject({ platform_access: 'both' });
+    expect(await code(s.svc.createStaff(club, caller, { ...NEW_STAFF, access: 'web' }))).toBe('400 ACCESS_INVALID');
+  });
+
   it('no departmentId asks with null, and creates the profile without one', async () => {
     const s = setup(true);
     await s.svc.createStaff(club, caller, NEW_STAFF);

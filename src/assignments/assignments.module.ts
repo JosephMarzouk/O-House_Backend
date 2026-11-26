@@ -46,7 +46,17 @@ export function optionalText(v: unknown, field: string): string | null {
   return v;
 }
 
-const MAGIC = { jpeg: [0xff, 0xd8, 0xff], png: [0x89, 0x50, 0x4e, 0x47] } as const;
+/** A question's comment (the staff member's own words): at most 500 characters, trimmed; blank clears it. */
+export const MAX_COMMENT = 500;
+export function commentText(v: unknown): string | null {
+  const text = optionalText(v, 'note');
+  if (text !== null && text.trim().length > MAX_COMMENT) {
+    throw refused('NOTE_TOO_LONG', `A comment is at most ${MAX_COMMENT} characters`);
+  }
+  return text;
+}
+
+const MAGIC = { jpeg:[0xff, 0xd8, 0xff], png: [0x89, 0x50, 0x4e, 0x47] } as const;
 
 /** The file really is what its path will claim (by its first bytes, not the client's content type). */
 export function evidence(file: Upload, kind: keyof typeof MAGIC): Buffer {
@@ -195,7 +205,7 @@ export class AssignmentsService {
   async answer(user: CurrentUser, itemId: string, body: { answer?: unknown; note?: unknown }) {
     const params = {
       p_item_id: itemId,
-      p_note: optionalText(body?.note, 'note'),
+      p_note: commentText(body?.note),
       p_answer: optionalText(body?.answer, 'answer'),
     };
     must(await this.supabase.forUser(user.club, user.jwt).rpc('mark_item_done', params));

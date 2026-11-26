@@ -5,6 +5,7 @@ import {
   evidence,
   fetchAll,
   MAX_VIDEO_BYTES,
+  commentText,
   optionalText,
   photoOrVideo,
   scanCode,
@@ -105,6 +106,14 @@ describe('phone input: an app bug is refused (parked), never retried forever', (
     expect(code(() => photoOrVideo({ buffer: png, size: png.length }))).toBe('INVALID_FILE');
     expect(code(() => photoOrVideo(undefined))).toBe('INVALID_FILE');
     expect(photoPath('a1', 'i1', 'p1', 'mp4')).toBe('photos/a1/i1-p1.mp4');
+  });
+
+  it('a question comment is at most 500 characters once trimmed; blank passes through to clear it', () => {
+    expect(commentText(undefined)).toBeNull();
+    expect(commentText('  ')).toBe('  ');
+    expect(commentText('x'.repeat(500))).toBe('x'.repeat(500));
+    expect(commentText(` ${'x'.repeat(500)} `)).toBe(` ${'x'.repeat(500)} `);
+    expect(code(() => commentText('x'.repeat(501)))).toBe('NOTE_TOO_LONG');
   });
 
   it('notes and answers are optional text', () => {

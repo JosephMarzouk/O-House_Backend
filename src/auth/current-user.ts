@@ -7,7 +7,7 @@ import type { Club } from '../clubs/clubs';
  * the API never asks for it (same list as the portal's PROFILE_COLUMNS).
  */
 export const PROFILE_COLUMNS =
-  'id, name, email, role, role_id, created_at, department_id, manager_id, active, must_change_password, locale';
+  'id, name, email, role, role_id, created_at, department_id, manager_id, active, must_change_password, locale, platform_access';
 
 export interface Profile {
   id: string;
@@ -22,6 +22,8 @@ export interface Profile {
   active: boolean | null;
   must_change_password: boolean | null;
   locale: string | null;
+  /** Where this person may sign in: 'portal' | 'app' | 'both'. */
+  platform_access?: string | null;
 }
 
 export interface CurrentUser {

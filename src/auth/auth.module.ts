@@ -20,7 +20,7 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import bcrypt from 'bcryptjs';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { Request } from 'express';
 import { ClubsService } from '../clubs/clubs.module';
 import type { Club } from '../clubs/clubs';
@@ -29,6 +29,7 @@ import { isUuid } from '../common/errors.filter';
 import { SupabaseService } from '../supabase/supabase.module';
 import { Public } from './public.decorator';
 import { CurrentUser, User } from './current-user';
+import { Client, clientOf, isPortalServer, PlatformAccess, platformAllows, platformDenied } from './platform';
 import { ACCESS_TTL_S, DB_TTL_S, newRefreshToken, REFRESH_TTL_MS, sha256, TokenService } from './tokens';
 import {
   afterFailure,
@@ -80,12 +81,17 @@ export class LoginsService {
     return data;
   }
 
-  /** Active, with a role: the same bar the guard sets on every request. */
-  private async mayUse(club: Club, userId: string): Promise<boolean> {
-    const p = await this.one<{ role_id: string | null; active: boolean | null }>(
-      this.db(club).from('profiles').select('role_id, active').eq('id', userId).maybeSingle(),
+  /**
+   * Active, with a role: the same bar the guard sets on every request. Then
+   * the Access setting must allow this client ('portal' from the portal's
+   * server, 'app' otherwise).
+   */
+  private async mayUse(club: Club, userId: string, client: Client): Promise<'ok' | 'no_access' | 'platform'> {
+    const p = await this.one<{ role_id: string | null; active: boolean | null; platform_access: string | null }>(
+      this.db(club).from('profiles').select('role_id, active, platform_access').eq('id', userId).maybeSingle(),
     );
-    return !!p?.role_id && p.active !== false;
+    if (!p?.role_id || p.active === false) return 'no_access';
+    return platformAllows(p.platform_access, client) ? 'ok' : 'platform';
   }
 
   /**
@@ -97,7 +103,7 @@ export class LoginsService {
     return must(await this.supabase.forUser(caller.club, caller.jwt).rpc(fn, args)) === true;
   }
 
-  private async issue(club: Club, userId: string, family: string): Promise<Tokens> {
+  private async issue(club: Club, userId: string, family: string, client: Client): Promise<Tokens> {
     const refreshToken = newRefreshToken();
     await this.one(
       this.db(club).from('refresh_tokens').insert({
@@ -107,10 +113,10 @@ export class LoginsService {
         expires_at: new Date(Date.now() + REFRESH_TTL_MS).toISOString(),
       }),
     );
-    return { accessToken: this.tokens.accessToken(club, userId), refreshToken, expiresIn: ACCESS_TTL_S, userId };
+    return { accessToken: this.tokens.accessToken(club, userId, Date.now(), client), refreshToken, expiresIn: ACCESS_TTL_S, userId };
   }
 
-  async login(club: Club, typed: unknown, password: unknown): Promise<Tokens> {
+  async login(club: Club, typed: unknown, password: unknown, client: Client = 'app'): Promise<Tokens> {
     if (typeof password !== 'string' || password.length === 0 || password.length > 200) throw invalidLogin();
     const key = parseLogin(typed);
     const row = key
@@ -133,18 +139,18 @@ export class LoginsService {
       }
       throw invalidLogin();
     }
-    if (!(await this.mayUse(club, row.user_id))) {
-      throw new ForbiddenException({ code: 'NO_ACCESS', message: 'This account has no access' });
-    }
+    const may = await this.mayUse(club, row.user_id, client);
+    if (may === 'no_access') throw new ForbiddenException({ code: 'NO_ACCESS', message: 'This account has no access' });
+    if (may === 'platform') throw platformDenied(client);
     if (row.failed_count > 0 || row.locked_until) {
       await this.one(
         this.db(club).from('user_logins').update({ failed_count: 0, locked_until: null }).eq('user_id', row.user_id),
       );
     }
-    return this.issue(club, row.user_id, randomUUID());
+    return this.issue(club, row.user_id, randomUUID(), client);
   }
 
-  async refresh(club: Club, presented: unknown): Promise<Tokens> {
+  async refresh(club: Club, presented: unknown, client: Client = 'app'): Promise<Tokens> {
     if (typeof presented !== 'string' || presented.length > 100) throw signInAgain();
     const row = await this.one<{
       id: string;
@@ -175,7 +181,10 @@ export class LoginsService {
       );
       throw signInAgain();
     }
-    if (!(await this.mayUse(club, row!.user_id))) throw signInAgain();
+    const may = await this.mayUse(club, row!.user_id, client);
+    if (may === 'no_access') throw signInAgain();
+    // Said plainly, so the app and the portal can tell the person why.
+    if (may === 'platform') throw platformDenied(client);
 
     if (verdict === 'ok') {
       await this.one(
@@ -186,7 +195,7 @@ export class LoginsService {
           .is('revoked_at', null),
       );
     }
-    return this.issue(club, row!.user_id, row!.family);
+    return this.issue(club, row!.user_id, row!.family, client);
   }
 
   async logout(club: Club, presented: unknown): Promise<void> {
@@ -212,10 +221,18 @@ export class LoginsService {
       password?: unknown;
       roleId?: unknown;
       departmentId?: unknown;
+      access?: unknown;
     },
   ): Promise<{ id: string }> {
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name) throw bad('FIELDS_REQUIRED', 'Name is required');
+    // Where the person may sign in. The portal requires it (pre-filled from the
+    // role); a portal from before the setting sends none, and gets 'both' —
+    // the role still decides (portal.view, staff_app.view).
+    const access: PlatformAccess = body.access === undefined || body.access === null ? 'both' : (body.access as PlatformAccess);
+    if (access !== 'portal' && access !== 'app' && access !== 'both') {
+      throw bad('ACCESS_INVALID', 'Access must be portal, app or both');
+    }
     if (!isUuid(body.roleId)) throw bad('ROLE_REQUIRED', 'Choose a role');
     const roleId = body.roleId;
     if (body.departmentId != null && !isUuid(body.departmentId)) throw bad('DEPARTMENT_INVALID', 'Not a department');
@@ -258,6 +275,7 @@ export class LoginsService {
         role_id: roleId,
         department_id: departmentId,
         must_change_password: false,
+        platform_access: access,
       }),
     );
     const { error } = await db.from('user_logins').insert({ user_id: id, phone: ph, email: em, password_hash: hash });
@@ -331,7 +349,7 @@ export class AuthController {
   @Post('login')
   @HttpCode(200)
   login(@Req() req: Request, @Body() body: { login?: unknown; password?: unknown }) {
-    return this.logins.login(clubOf(this.clubs, req), body?.login, body?.password);
+    return this.logins.login(clubOf(this.clubs, req), body?.login, body?.password, clientOf(req));
   }
 
   @Public()
@@ -339,7 +357,7 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(200)
   refresh(@Req() req: Request, @Body('refreshToken') token: unknown) {
-    return this.logins.refresh(clubOf(this.clubs, req), token);
+    return this.logins.refresh(clubOf(this.clubs, req), token, clientOf(req));
   }
 
   @Public()
@@ -359,9 +377,7 @@ export class AuthController {
    */
   @Get('db-token')
   dbToken(@Req() req: Request, @User() user: CurrentUser) {
-    const sent = Buffer.from(req.header('x-ohouse-portal-key') ?? '');
-    const want = Buffer.from(process.env.PORTAL_GATEWAY_KEY ?? '');
-    if (want.length === 0 || sent.length !== want.length || !timingSafeEqual(sent, want)) {
+    if (!isPortalServer(req)) {
       throw new ForbiddenException({ code: 'GATEWAY_REQUIRED', message: 'Server callers only' });
     }
     return { token: user.jwt, expiresIn: DB_TTL_S, userId: user.id };

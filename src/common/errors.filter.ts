@@ -40,6 +40,9 @@ const REFUSALS: ReadonlyArray<[needle: string, code: string]> = [
   ['Assignment is closed', 'ASSIGNMENT_CLOSED'],
   // Several assignees: another one acted first and owns the round.
   ['ASSIGNMENT_TAKEN', 'ASSIGNMENT_TAKEN'],
+  // Deleted in the portal while the phone still had it queued (26 Nov).
+  ['ASSIGNMENT_DELETED', 'ASSIGNMENT_DELETED'],
+  ['NOTE_TOO_LONG', 'NOTE_TOO_LONG'],
   ['Invalid locale', 'INVALID_FIELD'], // set_locale
   ['INVALID_TOKEN', 'INVALID_FIELD'], // register_device_token
 ];

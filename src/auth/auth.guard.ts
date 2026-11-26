@@ -17,6 +17,7 @@ import { SupabaseService } from '../supabase/supabase.module';
 import { must } from '../common/upstream';
 import { IS_PUBLIC } from './public.decorator';
 import { PROFILE_COLUMNS, Profile } from './current-user';
+import { platformAllows, platformDenied } from './platform';
 
 const PROFILE_TTL_MS = 60_000;
 const FAILED_AUTH_LIMIT = 30; // per IP per minute
@@ -33,6 +34,8 @@ const FAILED_AUTH_WINDOW_MS = 60_000;
  *   3. The caller must have a profile with a role (role_id), and not be deactivated.
  *      A caller with no profile never reaches Postgres through the API: that
  *      is the NULL-role case that made the role RPCs fail open.
+ *   4. The token's client (portal or app) must still be allowed by the
+ *      person's Access setting (profiles.platform_access).
  *
  * Postgres then sees a short-lived token minted for this user (tokens.ts),
  * and verifies it again with the key the club imported.
@@ -69,14 +72,20 @@ export class AuthGuard implements CanActivate {
     // Our own access token, checked against THIS club's key and issuer: a
     // club A token sent with X-Club: b fails the signature and the issuer.
     // Verified locally, so there is no key server to be unreachable.
-    const userId = this.tokens.verifyAccess(club, token);
-    if (!userId) this.reject(ip);
+    const claims = this.tokens.verifyAccessClaims(club, token);
+    if (!claims) this.reject(ip);
+    const userId = claims.sub;
 
     // What the rest of the request uses to reach Postgres as this person.
     const jwt = this.tokens.dbToken(club, userId);
     const profile = await this.profile(club, userId, jwt);
     if (!profile || !profile.role_id || profile.active === false) {
       throw new ForbiddenException({ code: 'NO_ACCESS', message: 'This account has no access' });
+    }
+    // Access changed since sign-in (the profile cache makes that a minute at
+    // most). A token from before `cl` existed is let through until it expires.
+    if (claims.client && !platformAllows(profile.platform_access, claims.client)) {
+      throw platformDenied(claims.client);
     }
 
     req.user = { id: userId, jwt, club, profile };

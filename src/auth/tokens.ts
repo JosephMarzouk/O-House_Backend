@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { createHash, createPrivateKey, createPublicKey, KeyObject, randomBytes, sign, verify } from 'node:crypto';
 import type { Club, EcJwk } from '../clubs/clubs';
+import type { Client } from './platform';
 
 /**
  * The tokens the API issues. Node's own crypto, no JWT library: ES256 over
@@ -89,17 +90,29 @@ export class TokenService {
     return k;
   }
 
-  accessToken(club: Club, userId: string, now = Date.now()): string {
+  /**
+   * `cl` is where the token was issued: 'portal' (the portal's server, proven
+   * by its gateway key) or 'app'. The guard re-checks it against the user's
+   * Access setting, so a change applies within its 60 s profile cache.
+   */
+  accessToken(club: Club, userId: string, now = Date.now(), client?: Client): string {
     const iat = Math.floor(now / 1000);
     return signJwt(
-      { sub: userId, iss: apiIssuer(club), aud: API_AUDIENCE, iat, exp: iat + ACCESS_TTL_S },
+      { sub: userId, iss: apiIssuer(club), aud: API_AUDIENCE, iat, exp: iat + ACCESS_TTL_S, ...(client ? { cl: client } : {}) },
       this.keysFor(club).api,
     );
   }
 
   /** The user id of a valid access token for this club; null otherwise. */
   verifyAccess(club: Club, token: string, now = Date.now()): string | null {
-    return verifyJwt(token, this.keysFor(club).apiPublic, { iss: apiIssuer(club), aud: API_AUDIENCE }, now)?.sub ?? null;
+    return this.verifyAccessClaims(club, token, now)?.sub ?? null;
+  }
+
+  /** The user id and issuing client of a valid access token; null otherwise. A token from before `cl` has none. */
+  verifyAccessClaims(club: Club, token: string, now = Date.now()): { sub: string; client: Client | null } | null {
+    const c = verifyJwt(token, this.keysFor(club).apiPublic, { iss: apiIssuer(club), aud: API_AUDIENCE }, now);
+    if (!c) return null;
+    return { sub: c.sub, client: c.cl === 'portal' || c.cl === 'app' ? c.cl : null };
   }
 
   /** A short-lived token PostgREST accepts as this user (role authenticated). */
