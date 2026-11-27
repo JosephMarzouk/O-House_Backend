@@ -6,7 +6,7 @@ order. A club takes about an hour, most of it in the Supabase and Railway dashbo
 | File | What it is | Edit it? |
 |---|---|---|
 | `baseline.sql` | The whole database structure: every table, function, security policy, trigger, the evidence bucket. Made from O House's live database. | **No.** Rebuild it (see the end) |
-| `seed.sql` | The starting rows: the 31 permissions, the default roles (Admin, Manager, Inspector, Cleaner), the app's force-update row. | Yes, for clubs created after the edit |
+| `seed.sql` | The starting rows: the 32 permissions, the default roles (Admin, Manager, Inspector, Cleaner), the app's force-update row. | Yes, for clubs created after the edit |
 | `club-setup.sql` | Per club, made by `new-club-kit.mjs`: the club's gateway keys, the first Admin, the Data API gate on. | No: generated |
 | `new-club-kit.mjs` | Makes one club's secrets and its `club-setup.sql`, outside the repo. `--keys-only` for a database that already exists (O House). | |
 | `dump-schema.ps1`, `build-baseline.py` | Refresh `baseline.sql` from the live database. | |
@@ -142,6 +142,19 @@ House's live database:
    migration history, so `supabase db push` later runs only newer migrations.
 
 Made on 23 Nov 2026 from O House (Postgres 17.6), through migration `20261119121123_choice_and_categories`.
+
+**Brought up to date 27 Nov 2026, through `20261127075639_pilot_tickets_nov`** (platform access, soft deletes,
+delete users, evidence retention: `private.media_purge_log`, `private.job_runs`, the bucket limit 5 MB, the
+`users.delete` permission, granted only to the locked Admin role). Not from the live database: the old
+baseline and `seed.sql` were loaded on a scratch Postgres 17, the new migration applied, and
+`schema-dump.sql` taken from that (same `pg_dump` flags, then `build-baseline.py`). The new baseline plus
+`seed.sql` ran clean on a fresh database, and its structure matched the migrated one line for line.
+`seed.sql` now has 32 permissions (`users.delete` added). Run the next refresh from the live database as
+above.
+
+**Evidence retention on a new club:** the API deletes photos and videos of finished checklists after 90 days
+only when its `RETENTION` variable is `on` (off when unset, `dry-run` only lists). Leave it off until the club
+has agreed; see `o-house-api/README.md` and `railway.env.template`.
 
 **Tested 23 Nov** on a scratch Postgres 17 with the Supabase pieces the schema uses (`auth.uid()`, the
 four roles, `storage.buckets`, pgcrypto): `baseline.sql`, `seed.sql` and a generated `club-setup.sql` ran

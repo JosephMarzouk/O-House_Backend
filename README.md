@@ -217,6 +217,29 @@ No function changed its parameters, and the API needed no code change: `GET /ass
   `set_club_location` works once, for the Admin role only. A wrong pin is cleared by support:
   `delete from public.club_location;`.
 
+## Pilot tickets, 26-27 Nov (migration `20261127075639_pilot_tickets_nov`)
+
+- **Platform access.** `profiles.platform_access` is `portal`, `app` or `both` (default from the role). The
+  access token carries `cl` (`portal` or `app`): the portal's server proves itself with the header
+  `x-ohouse-portal-key` (= `PORTAL_GATEWAY_KEY`), anything else is the app (`src/auth/platform.ts`). Login,
+  refresh and the guard refuse a client the user's Access setting excludes: **403 `PLATFORM_DENIED`**. A
+  token from before `cl` is let through until it expires. Changed by `set_user_access` (Admin, `users.edit`).
+- **Refusal codes added:** `NOTE_TOO_LONG` (a question's comment is over 500 characters, 422),
+  `ASSIGNMENT_DELETED` (422), `ROUND_DELETED`, `NAME_MISMATCH` (typed name wrong on delete user),
+  `LAST_ADMIN`, `OWN_ACCOUNT`, `INVALID_ACCESS` / `ACCESS_INVALID`; `NO_ACCESS` (403) when the account may use neither platform.
+  `users.delete` goes to the locked Admin role only; `save_role` never gives it to another role.
+- **Deletes are soft:** never-submitted checklists (`checklists.delete`), round templates (`planner.delete`) and
+  users (`users.delete`) get `deleted_at` and drop out of lists; a user's login stops working.
+- **Evidence retention (`src/media/retention.module.ts`).** Once a night per club the API deletes photos and
+  videos of finished checklists older than 90 days (signatures kept, open checklists never touched) and
+  bucket files nobody points at that are over 7 days old, through the Storage API, logging each in
+  `private.media_purge_log`. `claim_job_run` lets only one API run the job per Cairo day.
+  - `RETENTION` unset: **off** (a deploy or a local API never deletes by surprise).
+  - `RETENTION=dry-run`: logs what would go; deletes and claims nothing.
+  - `RETENTION=on`: deletes for real. Turn on dry-run first, read the log, then `on`.
+  - `RETENTION_AT=HH:MM` (Cairo, default `03:00`) moves the run; for testing.
+  The portal's dashboard warns past 800 MB of stored evidence; the bucket's file limit is 5 MB.
+
 ## Keys (Step 0)
 
 - **API secret key:** Supabase Dashboard → Project Settings → API Keys → create a secret key named

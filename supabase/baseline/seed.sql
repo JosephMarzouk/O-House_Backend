@@ -5,7 +5,7 @@
 -- Safe to run twice: every insert skips rows that already exist.
 --
 -- What it adds:
---   1. The permission catalog (31 keys). The portal and the database both
+--   1. The permission catalog (32 keys). The portal and the database both
 --      check these keys; a club can't invent new ones.
 --   2. The four default roles (Admin, Manager, Inspector, Cleaner) with the
 --      permissions they have at O House today (copied from the live database
@@ -51,6 +51,7 @@ insert into public.permissions (key, section, module, action, label_en, label_ar
   ('users.view',               'staff',      'users',         'view',         'See the staff list',                                    'عرض قائمة المستخدمين',                      210),
   ('users.create',             'staff',      'users',         'create',       'Add staff accounts',                                    'إضافة حسابات الموظفين',                     220),
   ('users.edit',               'staff',      'users',         'edit',         'Change a person''s department, manager, role and password', 'تغيير قسم الموظف ومديره ودوره وكلمة المرور', 230),
+  ('users.delete',             'staff',      'users',         'delete',       'Delete users (built-in Admin only)',                    'حذف المستخدمين (للمسؤول الأساسي فقط)',      240),
   ('phones.view',              'staff',      'phones',        'view',         'See phone numbers',                                     'عرض أرقام الهواتف',                         240),
   ('roles.view',               'staff',      'roles',         'view',         'See roles and their history',                           'عرض الأدوار وسجل تغييراتها',                250),
   ('roles.create',             'staff',      'roles',         'create',       'Create roles',                                          'إنشاء الأدوار',                             260),
@@ -83,7 +84,7 @@ join (values
   ('admin', 'places.view'), ('admin', 'places.create'), ('admin', 'places.edit'),
   ('admin', 'places.delete'), ('admin', 'departments.view'), ('admin', 'departments.create'),
   ('admin', 'departments.edit'), ('admin', 'departments.delete'), ('admin', 'users.view'),
-  ('admin', 'users.create'), ('admin', 'users.edit'), ('admin', 'phones.view'),
+  ('admin', 'users.create'), ('admin', 'users.edit'), ('admin', 'users.delete'), ('admin', 'phones.view'),
   ('admin', 'roles.view'), ('admin', 'roles.create'), ('admin', 'roles.edit'),
   ('admin', 'roles.delete'), ('admin', 'club_settings.view'), ('admin', 'club_settings.edit'),
 

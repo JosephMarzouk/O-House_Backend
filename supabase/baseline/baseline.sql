@@ -10,7 +10,7 @@
 -- Never re-run it on a database that is in use, and never use it to make a
 -- change: a change is a new file in supabase/migrations, applied to every
 -- club. (Re-running an old full schema once silently undid security fixes.)
--- Includes every migration up to 20261119121123 (choice_and_categories).
+-- Includes every migration up to 20261127075639 (pilot_tickets_nov).
 -- =====================================================================
 
 create extension if not exists pgcrypto with schema extensions;
@@ -21,7 +21,7 @@ create extension if not exists "uuid-ossp" with schema extensions;
 --
 
 
--- Dumped from database version 17.6
+-- Dumped from database version 17.12
 -- Dumped by pg_dump version 17.12
 
 SET statement_timeout = 0;
@@ -187,6 +187,10 @@ CREATE FUNCTION private.claim_assignment(p_assignment_id uuid) RETURNS void
     AS $$
 declare v_owner uuid; v_owner_name text;
 begin
+  if exists (select 1 from public.submissions
+              where id = p_assignment_id and deleted_at is not null) then
+    raise exception 'ASSIGNMENT_DELETED';
+  end if;
   if not exists (select 1 from public.submissions
                   where id = p_assignment_id and auth.uid() = any (assignee_ids)) then
     raise exception 'Not authorized';
@@ -733,6 +737,9 @@ begin
   if (p_scope = 'departments') <> (cardinality(v_depts) > 0) then
     raise exception 'DEPARTMENTS_REQUIRED';  -- given iff scope = 'departments'
   end if;
+  if 'users.delete' = any (v_perms) then
+    raise exception 'NOT_GRANTABLE';  -- the built-in Admin role's alone
+  end if;
   -- No escalation: nothing the caller doesn't hold, no one the caller can't
   -- assign (which also keeps the Admin role out of every assignable list).
   -- staff_app.view is a trait, not a power: anyone managing roles may give it.
@@ -805,10 +812,27 @@ $$;
 
 
 --
+-- Name: user_open_checklists(uuid); Type: FUNCTION; Schema: private; Owner: -
+--
+
+CREATE FUNCTION private.user_open_checklists(p_user_id uuid) RETURNS TABLE(id uuid, shared boolean)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+  select s.id, cardinality(s.assignee_ids) > 1
+    from public.submissions s
+   where p_user_id = any (s.assignee_ids)
+     and s.deleted_at is null
+     and s.status in ('pending', 'in_progress')
+     and s.reviewed_at is null
+$$;
+
+
+--
 -- Name: admin_staff_list(); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.admin_staff_list() RETURNS TABLE(id uuid, name text, email text, phone text, role text, department_id uuid, manager_id uuid, active boolean, must_change_password boolean)
+CREATE FUNCTION public.admin_staff_list() RETURNS TABLE(id uuid, name text, email text, phone text, role text, department_id uuid, manager_id uuid, active boolean, must_change_password boolean, platform_access text)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
     AS $$
@@ -820,9 +844,10 @@ begin
   return query
     select p.id, p.name, p.email,
            case when v_phones then p.phone end,
-           p.role, p.department_id, p.manager_id, p.active, p.must_change_password
+           p.role, p.department_id, p.manager_id, p.active, p.must_change_password, p.platform_access
       from public.profiles p
      where private.can_see_staff(p.id)
+       and p.deleted_at is null
      order by p.role, p.name;
 end;
 $$;
@@ -1026,6 +1051,73 @@ CREATE FUNCTION public.can_manage_user(p_user_id uuid) RETURNS boolean
                         where p.id = p_user_id and p.role_id = any (private.assignable_role_ids())),
          false)
 $$;
+
+
+--
+-- Name: claim_job_run(text, date); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.claim_job_run(p_job text, p_day date) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+begin
+  insert into private.job_runs (job, run_date) values (p_job, p_day) on conflict do nothing;
+  return found;
+end $$;
+
+
+--
+-- Name: claim_media_purge(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.claim_media_purge(p_limit integer DEFAULT 200) RETURNS TABLE(path text, bytes bigint, reason text)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO ''
+    AS $_$
+declare
+  v_cutoff date := (now() at time zone 'Africa/Cairo')::date - 90;
+  -- O House's pilot backups point at files too; other clubs never had them.
+  v_backups text := case when to_regclass('private.pilot_backup_assignment_items') is not null
+                          and to_regclass('private.pilot_backup_submissions') is not null
+    then ' union select unnest(photo_paths) from private.pilot_backup_assignment_items'
+      || ' union select signature_url from private.pilot_backup_submissions where signature_url is not null'
+    else '' end;
+begin
+  return query execute $q$
+  with expired as (
+    select x.p as path, 'expired'::text as reason
+      from public.assignment_items i
+      join public.submissions s on s.id = i.assignment_id
+     cross join lateral unnest(i.photo_paths) x(p)
+     where cardinality(i.photo_paths) > 0
+       and coalesce((s.completed_at at time zone 'Africa/Cairo')::date, s.end_date, s.scheduled_date,
+                    (s.created_at at time zone 'Africa/Cairo')::date) < $1
+       and (s.deleted_at is not null
+            or s.status = 'approved'
+            or (s.status in ('pending', 'in_progress') and s.reviewed_at is null
+                and coalesce(s.extended_until, now()) <= now()))
+  ),
+  referenced as (
+    select unnest(photo_paths) as p from public.assignment_items
+    union select signature_url from public.submissions where signature_url is not null
+    $q$ || v_backups || $q$
+  ),
+  orphans as (
+    select o.name as path, 'orphan'::text as reason
+      from storage.objects o
+     where o.bucket_id = 'checklist-media'
+       and o.created_at < now() - interval '7 days'
+       and not exists (select 1 from referenced r where r.p = o.name)
+  ),
+  todo as (select * from expired union all select * from orphans)
+  select t.path, (o.metadata ->> 'size')::bigint, t.reason
+    from todo t
+    left join storage.objects o on o.bucket_id = 'checklist-media' and o.name = t.path
+   order by t.reason, t.path
+   limit $2
+  $q$ using v_cutoff, greatest(coalesce(p_limit, 200), 1);
+end $_$;
 
 
 --
@@ -1242,6 +1334,53 @@ $$;
 
 
 --
+-- Name: delete_assignment(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_assignment(p_assignment_id uuid) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare
+  v_s   public.submissions;
+  v_ids uuid[];
+begin
+  perform private.require('checklists.delete');
+
+  select * into v_s from public.submissions where id = p_assignment_id for update;
+  if not found or v_s.deleted_at is not null then raise exception 'NOT_FOUND'; end if;
+  if v_s.created_by is distinct from auth.uid() then
+    perform private.require_in_scope(p_assignment_id);
+  end if;
+  -- Never submitted: pending or in progress, and never sent back.
+  if v_s.status not in ('pending', 'in_progress') or v_s.reviewed_at is not null then
+    raise exception 'ALREADY_SUBMITTED';
+  end if;
+
+  if v_s.task_group_id is not null then
+    -- A multi-place task goes as one; places already submitted stay.
+    select array_agg(id) into v_ids
+      from public.submissions
+     where task_group_id = v_s.task_group_id
+       and deleted_at is null
+       and status in ('pending', 'in_progress')
+       and reviewed_at is null;
+  else
+    v_ids := array[p_assignment_id];
+  end if;
+
+  update public.submissions
+     set deleted_at = now(), deleted_by = auth.uid()
+   where id = any (v_ids);
+  delete from public.notifications where assignment_id = any (v_ids) and status = 'queued';
+  insert into public.submission_events (submission_id, event, actor_id)
+  select unnest(v_ids), 'deleted', auth.uid();
+
+  return cardinality(v_ids);
+end $$;
+
+
+--
 -- Name: delete_role(uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1270,6 +1409,145 @@ begin
   insert into public.role_audit (actor, action, role_id, before)
   values (auth.uid(), 'delete_role', p_role_id, private.role_snapshot(p_role_id));
   delete from public.roles where id = p_role_id;
+end $$;
+
+
+--
+-- Name: delete_round_template(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_round_template(p_template_id uuid) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare
+  v_today date := (now() at time zone 'Africa/Cairo')::date;
+  v_ids   uuid[];
+begin
+  perform private.require('planner.delete');
+
+  perform 1 from public.round_templates
+   where id = p_template_id and deleted_at is null
+   for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+
+  update public.round_templates
+     set deleted_at = now(), deleted_by = auth.uid(), active = false
+   where id = p_template_id;
+
+  select coalesce(array_agg(s.id), '{}') into v_ids
+    from public.submissions s
+    join public.rounds r on r.id = s.round_id
+   where r.round_template_id = p_template_id
+     and s.deleted_at is null
+     and s.scheduled_date >= v_today
+     and s.status = 'pending'
+     and not exists (select 1 from public.assignment_items i
+                      where i.assignment_id = s.id
+                        and (i.status <> 'pending' or cardinality(i.photo_paths) > 0));
+
+  update public.submissions
+     set deleted_at = now(), deleted_by = auth.uid()
+   where id = any (v_ids);
+  delete from public.notifications where assignment_id = any (v_ids) and status = 'queued';
+  insert into public.submission_events (submission_id, event, actor_id)
+  select unnest(v_ids), 'deleted', auth.uid();
+
+  return cardinality(v_ids);
+end $$;
+
+
+--
+-- Name: delete_user(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_user(p_user_id uuid, p_confirm_name text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare
+  v_today date := (now() at time zone 'Africa/Cairo')::date;
+  v_user  public.profiles;
+  v_admin boolean;
+  v_doomed uuid[];
+begin
+  perform private.require('users.delete');
+  if p_user_id = auth.uid() then raise exception 'OWN_ACCOUNT'; end if;
+
+  select * into v_user from public.profiles where id = p_user_id and deleted_at is null for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if lower(btrim(coalesce(p_confirm_name, ''))) <> lower(btrim(v_user.name)) then
+    raise exception 'NAME_MISMATCH';
+  end if;
+
+  select r.key = 'admin' and r.locked into v_admin from public.roles r where r.id = v_user.role_id;
+  if coalesce(v_admin, false) and not exists (
+       select 1 from public.profiles p join public.roles r on r.id = p.role_id
+        where r.key = 'admin' and r.locked and p.active and p.deleted_at is null and p.id <> p_user_id) then
+    raise exception 'LAST_ADMIN';
+  end if;
+
+  -- Never-submitted checklists: gone if theirs alone, left if shared.
+  select coalesce(array_agg(c.id), '{}') into v_doomed
+    from private.user_open_checklists(p_user_id) c where not c.shared;
+  update public.submissions
+     set deleted_at = now(), deleted_by = auth.uid()
+   where id = any (v_doomed);
+  delete from public.notifications where assignment_id = any (v_doomed) and status = 'queued';
+  insert into public.submission_events (submission_id, event, actor_id)
+  select unnest(v_doomed), 'deleted', auth.uid();
+
+  update public.submissions s
+     set assignee_ids   = array_remove(s.assignee_ids, p_user_id),
+         inspector_id   = case when s.inspector_id = p_user_id then null else s.inspector_id end,
+         inspector_name = case when s.inspector_id = p_user_id then '' else s.inspector_name end
+   where s.id in (select c.id from private.user_open_checklists(p_user_id) c where c.shared);
+
+  update public.rounds r
+     set assignee_ids = array_remove(r.assignee_ids, p_user_id),
+         assignee_id  = case when r.assignee_id = p_user_id
+                             then (array_remove(r.assignee_ids, p_user_id))[1] else r.assignee_id end
+   where p_user_id = any (r.assignee_ids) and r.scheduled_date >= v_today;
+
+  update public.profiles set manager_id = null where manager_id = p_user_id;
+
+  delete from public.notifications where recipient_id = p_user_id and status = 'queued';
+  delete from public.user_logins    where user_id = p_user_id;
+  delete from public.refresh_tokens where user_id = p_user_id;
+  delete from public.device_tokens  where user_id = p_user_id;
+
+  update public.profiles
+     set active = false, deleted_at = now(), deleted_by = auth.uid(), phone = null
+   where id = p_user_id;
+
+  insert into public.role_audit (actor, action, role_id, target_user, before)
+  values (auth.uid(), 'delete_user', v_user.role_id, p_user_id,
+          jsonb_build_object('name', v_user.name, 'role_id', v_user.role_id,
+                             'checklists_deleted', cardinality(v_doomed)));
+end $$;
+
+
+--
+-- Name: delete_user_preview(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.delete_user_preview(p_user_id uuid) RETURNS jsonb
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare v_today date := (now() at time zone 'Africa/Cairo')::date;
+begin
+  perform private.require('users.delete');
+  if not exists (select 1 from public.profiles where id = p_user_id and deleted_at is null) then
+    raise exception 'NOT_FOUND';
+  end if;
+  return jsonb_build_object(
+    'checklists', (select count(*) from private.user_open_checklists(p_user_id) c where not c.shared),
+    'shared',     (select count(*) from private.user_open_checklists(p_user_id) c where c.shared),
+    'rounds',     (select count(*) from public.rounds r
+                    where p_user_id = any (r.assignee_ids) and r.scheduled_date >= v_today),
+    'reports',    (select count(*) from public.profiles p
+                    where p.manager_id = p_user_id and p.deleted_at is null));
 end $$;
 
 
@@ -1335,6 +1613,34 @@ $$;
 
 
 --
+-- Name: finish_media_purge(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.finish_media_purge(p_items jsonb) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare v_paths text[];
+begin
+  select coalesce(array_agg(e ->> 'path'), '{}') into v_paths
+    from jsonb_array_elements(coalesce(p_items, '[]')) e
+   where e ->> 'path' is not null;
+
+  update public.assignment_items i
+     set photo_paths     = array(select x from unnest(i.photo_paths) x where not (x = any (v_paths))),
+         media_purged_at = now()
+   where i.photo_paths && v_paths;
+
+  insert into private.media_purge_log (path, bytes, reason)
+  select e ->> 'path', (e ->> 'bytes')::bigint, coalesce(e ->> 'reason', 'expired')
+    from jsonb_array_elements(coalesce(p_items, '[]')) e
+   where e ->> 'path' is not null;
+
+  return cardinality(v_paths);
+end $$;
+
+
+--
 -- Name: handle_new_user(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1380,6 +1686,10 @@ declare
   v_assignment uuid; v_status text; v_correct jsonb; v_ok boolean;
   v_answer text := nullif(btrim(p_answer), '');
 begin
+  if p_note is not null and char_length(btrim(p_note)) > 500 then
+    raise exception 'NOTE_TOO_LONG';
+  end if;
+
   select i.assignment_id, s.status, i.correct
     into v_assignment, v_status, v_correct
   from public.assignment_items i
@@ -1395,7 +1705,8 @@ begin
   update public.assignment_items
      set status         = case when v_ok then 'done' else 'follow_up' end,
          done_at        = case when v_ok then now() end,
-         note           = coalesce(p_note, note),
+         -- null: keep the note; blank: clear it.
+         note           = case when p_note is null then note else nullif(btrim(p_note), '') end,
          reject_note    = null,
          answer         = coalesce(v_answer, answer),
          flagged_answer = case when v_ok then flagged_answer else coalesce(flagged_answer, v_answer) end,
@@ -1404,6 +1715,21 @@ begin
 
   update public.submissions set status = 'in_progress'
    where id = v_assignment and status = 'pending';
+end $$;
+
+
+--
+-- Name: media_storage_bytes(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.media_storage_bytes() RETURNS bigint
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+begin
+  perform private.require('club_settings.view');
+  return (select coalesce(sum((metadata ->> 'size')::bigint), 0)
+            from storage.objects where bucket_id = 'checklist-media');
 end $$;
 
 
@@ -1427,6 +1753,29 @@ CREATE FUNCTION public.my_access() RETURNS jsonb
     from private.my_role() r
    where r.id is not null
 $$;
+
+
+--
+-- Name: purge_housekeeping(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.purge_housekeeping() RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare v_pushes int; v_tokens int;
+begin
+  delete from public.notifications
+   where status in ('sent', 'skipped', 'failed')
+     and coalesce(sent_at, created_at) < now() - interval '90 days';
+  get diagnostics v_pushes = row_count;
+
+  delete from public.refresh_tokens
+   where coalesce(revoked_at, expires_at) < now() - interval '30 days';
+  get diagnostics v_tokens = row_count;
+
+  return jsonb_build_object('notifications', v_pushes, 'refresh_tokens', v_tokens);
+end $$;
 
 
 --
@@ -1641,6 +1990,9 @@ begin
 
     if v_rt is null or v_date is null then raise exception 'INVALID_PLAN'; end if;
     if v_date < v_today then raise exception 'PAST_DATE'; end if;
+    if exists (select 1 from public.round_templates where id = v_rt and deleted_at is not null) then
+      raise exception 'ROUND_DELETED';
+    end if;
 
     if cardinality(v_ids) = 0 then
       select id into v_round from public.rounds
@@ -1682,6 +2034,7 @@ begin
            inspector_id   = case when cardinality(v_ids) = 1 then v_ids[1] end,
            inspector_name = v_name
      where s.round_id = v_round
+       and s.deleted_at is null
        and s.assignee_ids is distinct from v_ids
        and s.status = 'pending'
        and not exists (select 1 from public.assignment_items i
@@ -1691,7 +2044,7 @@ begin
     v_moved := v_moved + v_n;
 
     select count(*) into v_n from public.submissions
-     where round_id = v_round and assignee_ids is distinct from v_ids;
+     where round_id = v_round and deleted_at is null and assignee_ids is distinct from v_ids;
     v_kept := v_kept + v_n;
 
     for v_place in
@@ -1706,7 +2059,8 @@ begin
        where rt.id = v_rt
        order by e.ord
     loop
-      -- The round already has this many checklists of the place: this entry exists.
+      -- The round already has this many checklists of the place: this entry
+      -- exists. Deleted ones count too, so a deleted checklist stays deleted.
       continue when v_place.occurrence <= (select count(*) from public.submissions s
                                             where s.round_id = v_round
                                               and s.source_template_id = v_place.id);
@@ -1834,6 +2188,35 @@ begin
     from jsonb_each(coalesce(p_recipients, '{}')) d,
          jsonb_array_elements_text(d.value) e
    where btrim(e.value) <> '';
+end $$;
+
+
+--
+-- Name: set_user_access(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.set_user_access(p_user_id uuid, p_access text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO ''
+    AS $$
+declare v_old text;
+begin
+  if public.can_manage_user(p_user_id) is not true then
+    raise exception 'FORBIDDEN: permission denied (users.edit)';
+  end if;
+  if p_access is null or p_access not in ('portal', 'app', 'both') then
+    raise exception 'INVALID_ACCESS';
+  end if;
+
+  select platform_access into v_old from public.profiles
+   where id = p_user_id and deleted_at is null for update;
+  if not found then raise exception 'NOT_FOUND'; end if;
+  if v_old = p_access then return; end if;
+
+  update public.profiles set platform_access = p_access where id = p_user_id;
+  insert into public.role_audit (actor, action, target_user, before, after)
+  values (auth.uid(), 'set_access', p_user_id,
+          jsonb_build_object('platform_access', v_old), jsonb_build_object('platform_access', p_access));
 end $$;
 
 
@@ -2147,6 +2530,45 @@ CREATE TABLE private.gateway_keys (
 
 
 --
+-- Name: job_runs; Type: TABLE; Schema: private; Owner: -
+--
+
+CREATE TABLE private.job_runs (
+    job text NOT NULL,
+    run_date date NOT NULL,
+    ran_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: media_purge_log; Type: TABLE; Schema: private; Owner: -
+--
+
+CREATE TABLE private.media_purge_log (
+    id bigint NOT NULL,
+    path text NOT NULL,
+    bytes bigint,
+    reason text NOT NULL,
+    purged_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT media_purge_log_reason_check CHECK ((reason = ANY (ARRAY['expired'::text, 'orphan'::text])))
+);
+
+
+--
+-- Name: media_purge_log_id_seq; Type: SEQUENCE; Schema: private; Owner: -
+--
+
+ALTER TABLE private.media_purge_log ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME private.media_purge_log_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: app_release; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2188,6 +2610,7 @@ CREATE TABLE public.assignment_items (
     category_id text,
     category_en text,
     category_ar text,
+    media_purged_at timestamp with time zone,
     CONSTRAINT assignment_items_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'done'::text, 'rejected'::text, 'follow_up'::text])))
 );
 
@@ -2225,7 +2648,11 @@ CREATE TABLE public.profiles (
     must_change_password boolean DEFAULT true NOT NULL,
     locale text DEFAULT 'en'::text NOT NULL,
     role_id uuid NOT NULL,
+    platform_access text DEFAULT 'both'::text NOT NULL,
+    deleted_at timestamp with time zone,
+    deleted_by uuid,
     CONSTRAINT profiles_locale_check CHECK ((locale = ANY (ARRAY['en'::text, 'ar'::text]))),
+    CONSTRAINT profiles_platform_access_check CHECK ((platform_access = ANY (ARRAY['portal'::text, 'app'::text, 'both'::text]))),
     CONSTRAINT profiles_role_check CHECK ((role = ANY (ARRAY['admin'::text, 'manager'::text, 'inspector'::text, 'cleaner'::text])))
 );
 
@@ -2249,6 +2676,8 @@ CREATE TABLE public.round_templates (
     active boolean DEFAULT true NOT NULL,
     created_by uuid DEFAULT auth.uid(),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone,
+    deleted_by uuid,
     CONSTRAINT round_templates_places_check CHECK ((jsonb_typeof(places) = 'array'::text))
 );
 
@@ -2313,6 +2742,8 @@ CREATE TABLE public.submissions (
     qr_required boolean DEFAULT false NOT NULL,
     task_group_id uuid,
     group_position smallint,
+    deleted_at timestamp with time zone,
+    deleted_by uuid,
     CONSTRAINT submissions_end_date_check CHECK (((end_date IS NULL) OR (end_date > scheduled_date))),
     CONSTRAINT submissions_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'in_progress'::text, 'submitted'::text, 'approved'::text, 'rejected'::text, 'follow_up'::text])))
 );
@@ -2416,10 +2847,10 @@ CREATE VIEW public.assignments_v WITH (security_invoker='on') AS
         CASE
             WHEN (a.round_id IS NOT NULL) THEN ( SELECT (count(*))::integer AS count
                FROM public.submissions g
-              WHERE (g.round_id = a.round_id))
+              WHERE ((g.round_id = a.round_id) AND (g.deleted_at IS NULL)))
             WHEN (a.task_group_id IS NOT NULL) THEN ( SELECT (count(*))::integer AS count
                FROM public.submissions g
-              WHERE (g.task_group_id = a.task_group_id))
+              WHERE ((g.task_group_id = a.task_group_id) AND (g.deleted_at IS NULL)))
             ELSE 1
         END AS group_size,
         CASE
@@ -2437,7 +2868,8 @@ CREATE VIEW public.assignments_v WITH (security_invoker='on') AS
    FROM (((public.submissions a
      LEFT JOIN public.rounds r ON ((r.id = a.round_id)))
      LEFT JOIN public.round_templates rt ON ((rt.id = r.round_template_id)))
-     LEFT JOIN public.task_groups tg ON ((tg.id = a.task_group_id)));
+     LEFT JOIN public.task_groups tg ON ((tg.id = a.task_group_id)))
+  WHERE (a.deleted_at IS NULL);
 
 
 --
@@ -2691,7 +3123,7 @@ CREATE TABLE public.submission_events (
     actor_id uuid,
     at timestamp with time zone DEFAULT now() NOT NULL,
     note text,
-    CONSTRAINT submission_events_event_check CHECK ((event = ANY (ARRAY['created'::text, 'claimed'::text, 'reassigned'::text, 'started'::text, 'submitted'::text, 'follow_up'::text, 'sent_back'::text, 'approved'::text, 'extended'::text])))
+    CONSTRAINT submission_events_event_check CHECK ((event = ANY (ARRAY['created'::text, 'claimed'::text, 'reassigned'::text, 'started'::text, 'submitted'::text, 'follow_up'::text, 'sent_back'::text, 'approved'::text, 'extended'::text, 'deleted'::text])))
 );
 
 
@@ -2782,6 +3214,22 @@ ALTER TABLE ONLY public.role_audit ALTER COLUMN id SET DEFAULT nextval('public.r
 
 ALTER TABLE ONLY private.gateway_keys
     ADD CONSTRAINT gateway_keys_pkey PRIMARY KEY (key_sha256);
+
+
+--
+-- Name: job_runs job_runs_pkey; Type: CONSTRAINT; Schema: private; Owner: -
+--
+
+ALTER TABLE ONLY private.job_runs
+    ADD CONSTRAINT job_runs_pkey PRIMARY KEY (job, run_date);
+
+
+--
+-- Name: media_purge_log media_purge_log_pkey; Type: CONSTRAINT; Schema: private; Owner: -
+--
+
+ALTER TABLE ONLY private.media_purge_log
+    ADD CONSTRAINT media_purge_log_pkey PRIMARY KEY (id);
 
 
 --
@@ -3949,7 +4397,7 @@ ALTER TABLE public.submissions ENABLE ROW LEVEL SECURITY;
 -- Name: submissions submissions_select; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY submissions_select ON public.submissions FOR SELECT TO authenticated USING (((inspector_id = ( SELECT auth.uid() AS uid)) OR (( SELECT auth.uid() AS uid) = ANY (assignee_ids)) OR (created_by = ( SELECT auth.uid() AS uid)) OR (( SELECT public.has_permission('checklists.view'::text) AS has_permission) AND ((( SELECT (private.my_role()).scope AS scope) = 'all'::text) OR private.can_see_submission(inspector_id, assignee_ids, template_id, source_template_id)))));
+CREATE POLICY submissions_select ON public.submissions FOR SELECT TO authenticated USING (((deleted_at IS NULL) AND ((inspector_id = ( SELECT auth.uid() AS uid)) OR (( SELECT auth.uid() AS uid) = ANY (assignee_ids)) OR (created_by = ( SELECT auth.uid() AS uid)) OR (( SELECT public.has_permission('checklists.view'::text) AS has_permission) AND ((( SELECT (private.my_role()).scope AS scope) = 'all'::text) OR private.can_see_submission(inspector_id, assignee_ids, template_id, source_template_id))))));
 
 
 --
@@ -4226,6 +4674,13 @@ REVOKE ALL ON FUNCTION private.user_has_permission(p_user_id uuid, p_key text) F
 
 
 --
+-- Name: FUNCTION user_open_checklists(p_user_id uuid); Type: ACL; Schema: private; Owner: -
+--
+
+REVOKE ALL ON FUNCTION private.user_open_checklists(p_user_id uuid) FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION admin_staff_list(); Type: ACL; Schema: public; Owner: -
 --
 
@@ -4325,6 +4780,22 @@ GRANT ALL ON FUNCTION public.can_manage_user(p_user_id uuid) TO service_role;
 
 
 --
+-- Name: FUNCTION claim_job_run(p_job text, p_day date); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.claim_job_run(p_job text, p_day date) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.claim_job_run(p_job text, p_day date) TO service_role;
+
+
+--
+-- Name: FUNCTION claim_media_purge(p_limit integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.claim_media_purge(p_limit integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.claim_media_purge(p_limit integer) TO service_role;
+
+
+--
 -- Name: TABLE notifications; Type: ACL; Schema: public; Owner: -
 --
 
@@ -4410,12 +4881,48 @@ GRANT ALL ON FUNCTION public."current_role"() TO service_role;
 
 
 --
+-- Name: FUNCTION delete_assignment(p_assignment_id uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.delete_assignment(p_assignment_id uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.delete_assignment(p_assignment_id uuid) TO authenticated;
+GRANT ALL ON FUNCTION public.delete_assignment(p_assignment_id uuid) TO service_role;
+
+
+--
 -- Name: FUNCTION delete_role(p_role_id uuid); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.delete_role(p_role_id uuid) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.delete_role(p_role_id uuid) TO authenticated;
 GRANT ALL ON FUNCTION public.delete_role(p_role_id uuid) TO service_role;
+
+
+--
+-- Name: FUNCTION delete_round_template(p_template_id uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.delete_round_template(p_template_id uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.delete_round_template(p_template_id uuid) TO authenticated;
+GRANT ALL ON FUNCTION public.delete_round_template(p_template_id uuid) TO service_role;
+
+
+--
+-- Name: FUNCTION delete_user(p_user_id uuid, p_confirm_name text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.delete_user(p_user_id uuid, p_confirm_name text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.delete_user(p_user_id uuid, p_confirm_name text) TO authenticated;
+GRANT ALL ON FUNCTION public.delete_user(p_user_id uuid, p_confirm_name text) TO service_role;
+
+
+--
+-- Name: FUNCTION delete_user_preview(p_user_id uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.delete_user_preview(p_user_id uuid) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.delete_user_preview(p_user_id uuid) TO authenticated;
+GRANT ALL ON FUNCTION public.delete_user_preview(p_user_id uuid) TO service_role;
 
 
 --
@@ -4433,6 +4940,14 @@ GRANT ALL ON FUNCTION public.enqueue_due_notifications() TO service_role;
 REVOKE ALL ON FUNCTION public.extend_assignment(p_assignment_id uuid, p_new_deadline timestamp with time zone, p_note text) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.extend_assignment(p_assignment_id uuid, p_new_deadline timestamp with time zone, p_note text) TO authenticated;
 GRANT ALL ON FUNCTION public.extend_assignment(p_assignment_id uuid, p_new_deadline timestamp with time zone, p_note text) TO service_role;
+
+
+--
+-- Name: FUNCTION finish_media_purge(p_items jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.finish_media_purge(p_items jsonb) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.finish_media_purge(p_items jsonb) TO service_role;
 
 
 --
@@ -4463,12 +4978,29 @@ GRANT ALL ON FUNCTION public.mark_item_done(p_item_id uuid, p_note text, p_answe
 
 
 --
+-- Name: FUNCTION media_storage_bytes(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.media_storage_bytes() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.media_storage_bytes() TO authenticated;
+GRANT ALL ON FUNCTION public.media_storage_bytes() TO service_role;
+
+
+--
 -- Name: FUNCTION my_access(); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.my_access() FROM PUBLIC;
 GRANT ALL ON FUNCTION public.my_access() TO authenticated;
 GRANT ALL ON FUNCTION public.my_access() TO service_role;
+
+
+--
+-- Name: FUNCTION purge_housekeeping(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.purge_housekeeping() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.purge_housekeeping() TO service_role;
 
 
 --
@@ -4558,6 +5090,15 @@ GRANT ALL ON FUNCTION public.set_locale(p_locale text) TO service_role;
 REVOKE ALL ON FUNCTION public.set_report_mail(p_frequency text, p_sender text, p_recipients jsonb) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.set_report_mail(p_frequency text, p_sender text, p_recipients jsonb) TO authenticated;
 GRANT ALL ON FUNCTION public.set_report_mail(p_frequency text, p_sender text, p_recipients jsonb) TO service_role;
+
+
+--
+-- Name: FUNCTION set_user_access(p_user_id uuid, p_access text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.set_user_access(p_user_id uuid, p_access text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.set_user_access(p_user_id uuid, p_access text) TO authenticated;
+GRANT ALL ON FUNCTION public.set_user_access(p_user_id uuid, p_access text) TO service_role;
 
 
 --
@@ -4754,6 +5295,20 @@ GRANT SELECT(locale),UPDATE(locale) ON TABLE public.profiles TO authenticated;
 --
 
 GRANT SELECT(role_id) ON TABLE public.profiles TO authenticated;
+
+
+--
+-- Name: COLUMN profiles.platform_access; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(platform_access) ON TABLE public.profiles TO authenticated;
+
+
+--
+-- Name: COLUMN profiles.deleted_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(deleted_at) ON TABLE public.profiles TO authenticated;
 
 
 --
@@ -4978,12 +5533,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENC
 
 
 --
--- Name: DEFAULT PRIVILEGES FOR SEQUENCES; Type: DEFAULT ACL; Schema: public; Owner: -
---
-
-
-
---
 -- Name: DEFAULT PRIVILEGES FOR FUNCTIONS; Type: DEFAULT ACL; Schema: public; Owner: -
 --
 
@@ -4994,12 +5543,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIO
 
 
 --
--- Name: DEFAULT PRIVILEGES FOR FUNCTIONS; Type: DEFAULT ACL; Schema: public; Owner: -
---
-
-
-
---
 -- Name: DEFAULT PRIVILEGES FOR TABLES; Type: DEFAULT ACL; Schema: public; Owner: -
 --
 
@@ -5007,12 +5550,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES 
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO anon;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO authenticated;
 ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO service_role;
-
-
---
--- Name: DEFAULT PRIVILEGES FOR TABLES; Type: DEFAULT ACL; Schema: public; Owner: -
---
-
 
 
 --
@@ -5074,7 +5611,8 @@ insert into supabase_migrations.schema_migrations (version, name) values
   ('20261112131629', 'report_mail_scope'),
   ('20261112135440', 'place_periods_opens_at'),
   ('20261118125812', 'assign_in_department_creator_sees'),
-  ('20261119121123', 'choice_and_categories')
+  ('20261119121123', 'choice_and_categories'),
+  ('20261127075639', 'pilot_tickets_nov')
 on conflict (version) do nothing;
 
 notify pgrst, 'reload schema';
